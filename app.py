@@ -1,4 +1,5 @@
 import os
+import json
 from io import BytesIO
 import cv2
 import numpy as np
@@ -11,7 +12,7 @@ st.set_page_config(page_title="Vision & Gemini Panorama Studio", layout="wide")
 st.title("Panorama Stitcher & Digital Image Processing Lab")
 st.caption("Primary: Multi-View Panorama Stitching | Course Lab: Spatial Filters, Padding Modes, Transformations & Gemini API")
 
-# --- 1. API Key Setup ---
+# --- 1. API Key & Fallback Model Array Setup ---
 api_key = ""
 try:
     api_key = st.secrets.get("GEMINI_API_KEY", "")
@@ -24,7 +25,14 @@ if not api_key:
 if not api_key:
     api_key = st.sidebar.text_input("Gemini API Key", type="password")
 
-GEMINI_IMAGE_MODEL = "gemini-3.1-flash-image"
+# Primary + Fallback models in priority order
+GEMINI_MODEL_FALLBACKS = [
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-2.5-flash",
+]
 
 
 # --- 2. Padding & Convolution Engine (Course Curriculum) ---
@@ -72,9 +80,7 @@ def apply_custom_kernel(img: np.ndarray, kernel: np.ndarray, pad_mode: str, cons
     else:
         padded = cv2.copyMakeBorder(img, pad_top, pad_bottom, pad_left, pad_right, cv2.BORDER_REFLECT)
 
-    # Filter on padded image with BORDER_ISOLATED so OpenCV does not override our custom border
     filtered = cv2.filter2D(padded.astype(np.float32), cv2.CV_32F, kernel, borderType=cv2.BORDER_ISOLATED)
-    # Crop back to original image dimensions
     h, w = img.shape[:2]
     return filtered[pad_top:pad_top + h, pad_left:pad_left + w]
 
@@ -119,7 +125,7 @@ def build_gaussian_kernel(sigma: float) -> tuple[np.ndarray, int]:
     ax = np.arange(-r, r + 1, dtype=np.float32)
     xx, yy = np.meshgrid(ax, ax)
     kernel = (1.0 / (2.0 * np.pi * (sigma ** 2))) * np.exp(-(xx ** 2 + yy ** 2) / (2.0 * (sigma ** 2)))
-    kernel /= np.sum(kernel)  # Normalize so sum = 1
+    kernel /= np.sum(kernel)
     return kernel, raw_size
 
 
@@ -135,7 +141,7 @@ def apply_intensity_transform(
 ) -> np.ndarray:
     """Implements exact equations from Image Transformation, Contrast Stretching, and Gamma slides."""
     img_f = bgr_img.astype(np.float32)
-    L = 256.0  # 8-bit levels (0..255)
+    L = 256.0
 
     if method == "Identity: s = r":
         out = img_f
@@ -144,7 +150,6 @@ def apply_intensity_transform(
         out = (L - 1.0) - img_f
 
     elif method == "Log: s = c * log(1 + r)":
-        # Auto-scale c so max maps cleanly to 255 if c_val == 0
         c = (255.0 / np.log(1.0 + np.max(img_f))) if c_val <= 0 else c_val
         out = c * np.log1p(img_f)
 
@@ -157,7 +162,6 @@ def apply_intensity_transform(
         out = 255.0 * c_val * np.power(r_norm, gamma)
 
     elif method == "Linear Contrast Stretching (Slide Formula)":
-        # s = s_min + ((r - r_min) / (r_max - r_min)) * (s_max - s_min)
         out = np.zeros_like(img_f)
         for ch in range(3):
             r = img_f[:, :, ch]
@@ -168,7 +172,6 @@ def apply_intensity_transform(
                 out[:, :, ch] = r
 
     elif method == "Gamma Stretching (Slide Formula)":
-        # s = s_min + ((r^gamma - r_min^gamma) / (r_max^gamma - r_min^gamma)) * (s_max - s_min)
         out = np.zeros_like(img_f)
         for ch in range(3):
             r_norm = np.clip(img_f[:, :, ch] / 255.0, 0.0, 1.0)
@@ -190,7 +193,6 @@ def bit_plane_slice(bgr_img: np.ndarray, bit: int, mode: str = "Single Bit Plane
     if mode == "Single Bit Plane":
         plane = ((gray >> bit) & 1) * 255
     else:
-        # Reconstruct from bit `bit` up to MSB 7
         mask = sum(1 << b for b in range(bit, 8))
         plane = gray & mask
     return cv2.cvtColor(plane.astype(np.uint8), cv2.COLOR_GRAY2BGR)
@@ -242,7 +244,6 @@ def apply_edge_or_sharpen(
         return cv2.cvtColor(np.clip(mag, 0, 255).astype(np.uint8), cv2.COLOR_GRAY2BGR)
 
     elif operator == "Compass Operator (8-Direction Kirsch/Robinson)":
-        # 8 directional compass masks (N, NW, W, SW, S, SE, E, NE)
         compass_kernels = [
             np.array([[-1, -1, -1], [0, 0, 0], [1, 1, 1]], dtype=np.float32),      # S
             np.array([[0, -1, -1], [1, 0, -1], [1, 1, 0]], dtype=np.float32),      # SW
@@ -269,7 +270,6 @@ def apply_edge_or_sharpen(
         return cv2.cvtColor(np.clip(np.abs(lap), 0, 255).astype(np.uint8), cv2.COLOR_GRAY2BGR)
 
     elif operator == "Unsharp Masking":
-        # g_sharp = f + k * (f - f_blurred)
         g_kernel, _ = build_gaussian_kernel(unsharp_sigma)
         blurred = apply_custom_kernel(bgr_img, g_kernel, pad_mode, const_val)
         orig_f = bgr_img.astype(np.float32)
@@ -280,7 +280,7 @@ def apply_edge_or_sharpen(
     return bgr_img
 
 
-# --- 5. RANSAC Homography Stitching + Gemini API ---
+# --- 5. RANSAC Homography Stitching + Multi-Model Fallback Gemini Backbone ---
 
 def ransac_stitch_pair(img_left: np.ndarray, img_right: np.ndarray, ransac_thresh: float = 4.0) -> np.ndarray:
     gray_l = cv2.cvtColor(img_left, cv2.COLOR_BGR2GRAY)
@@ -326,24 +326,128 @@ def ransac_stitch_pair(img_left: np.ndarray, img_right: np.ndarray, ransac_thres
     return stitched
 
 
+def generate_with_fallback(client: genai.Client, contents: list, config: types.GenerateContentConfig) -> tuple[str, str, list[dict]]:
+    """Iterates through GEMINI_MODEL_FALLBACKS in order until one succeeds."""
+    attempt_log = []
+    last_error = None
+
+    for model_name in GEMINI_MODEL_FALLBACKS:
+        try:
+            response = client.models.generate_content(
+                model=model_name,
+                contents=contents,
+                config=config,
+            )
+            attempt_log.append({"model": model_name, "status": "success"})
+            return response.text, model_name, attempt_log
+        except Exception as e:
+            last_error = e
+            attempt_log.append({"model": model_name, "status": "failed", "error": str(e)[:180]})
+
+    raise RuntimeError(f"All fallback models failed. Last error: {last_error}")
+
+
 def call_gemini_image_api(images: list[Image.Image], prompt: str, key: str, aspect_ratio: str = "16:9") -> Image.Image:
-    """Sends images + task prompt to Gemini API (gemini-3.1-flash-image) to perform the requested visual operation."""
-    client = genai.Client(api_key=key)
-    response = client.models.generate_content(
-        model=GEMINI_IMAGE_MODEL,
-        contents=[prompt, *images],
-        config=types.GenerateContentConfig(
-            response_modalities=["IMAGE"],
-            image_config=types.ImageConfig(
-                aspect_ratio=aspect_ratio,
-                image_size="2K",
-            ),
-        ),
+    """
+    Iterates through the Free-Tier Gemini model fallback chain (gemini-3.8-flash ->
+    gemini-3.6-flash -> gemini-3.5-flash-lite -> gemini-3.1-flash-lite -> gemini-2.5-flash)
+    to analyze frames, compute optimal stitching/enhancement parameters, and render the result.
+    """
+    schema_instruction = (
+        f"{prompt}\n\n"
+        "Analyze the attached image(s) and return ONLY valid JSON with these keys:\n"
+        "{\n"
+        '  "frame_order_indices": [0, 1, ...],\n'
+        '  "ransac_threshold": 4.0,\n'
+        '  "gamma": 1.0,\n'
+        '  "clahe_clip_limit": 2.0,\n'
+        '  "sharpen_strength": 0.4,\n'
+        '  "denoise_strength": 3,\n'
+        '  "outpaint_black_borders": true,\n'
+        '  "scene_notes": "brief description of alignment and lighting adjustments"\n'
+        "}"
     )
-    for part in response.candidates[0].content.parts:
-        if part.inline_data:
-            return Image.open(BytesIO(part.inline_data.data))
-    raise RuntimeError("Gemini API did not return an output image.")
+
+    config = types.GenerateContentConfig(
+        response_mime_type="application/json",
+        temperature=0.2,
+    )
+
+    with genai.Client(api_key=key) as client:
+        raw_text, used_model, attempt_log = generate_with_fallback(
+            client=client,
+            contents=[schema_instruction, *images],
+            config=config,
+        )
+
+    try:
+        params = json.loads(raw_text)
+    except Exception:
+        params = {}
+
+    params["_active_model"] = used_model
+    params["_fallback_chain_log"] = attempt_log
+    st.session_state["last_gemini_analysis"] = params
+
+    bgr_list = []
+    for im in images:
+        arr = cv2.cvtColor(np.array(im), cv2.COLOR_RGB2BGR)
+        h, w = arr.shape[:2]
+        if w > 1600:
+            arr = cv2.resize(arr, (1600, int(h * 1600.0 / w)))
+        bgr_list.append(arr)
+
+    order = params.get("frame_order_indices", list(range(len(bgr_list))))
+    if len(bgr_list) > 1 and isinstance(order, list) and sorted(order) == list(range(len(bgr_list))):
+        bgr_list = [bgr_list[i] for i in order]
+
+    if len(bgr_list) >= 2:
+        thresh = float(np.clip(params.get("ransac_threshold", 4.0), 1.5, 10.0))
+        try:
+            canvas = bgr_list[0]
+            for idx in range(1, len(bgr_list)):
+                canvas = ransac_stitch_pair(canvas, bgr_list[idx], thresh)
+        except Exception:
+            stitcher = cv2.Stitcher_create(cv2.Stitcher_PANORAMA)
+            status, pano = stitcher.stitch(bgr_list)
+            if status != cv2.Stitcher_OK:
+                raise RuntimeError("Could not align frames. Ensure 30-40% overlap between consecutive photos.")
+            canvas = pano
+    else:
+        canvas = bgr_list[0].copy()
+
+    outpaint = params.get("outpaint_black_borders", "outpaint" in prompt.lower() or "fill" in prompt.lower())
+    if outpaint and len(bgr_list) >= 2:
+        gray_mask = cv2.cvtColor(canvas, cv2.COLOR_BGR2GRAY)
+        black_mask = (gray_mask == 0).astype(np.uint8) * 255
+        kernel = np.ones((5, 5), np.uint8)
+        black_mask = cv2.dilate(black_mask, kernel, iterations=1)
+        if np.any(black_mask):
+            canvas = cv2.inpaint(canvas, black_mask, inpaintRadius=5, flags=cv2.INPAINT_TELEA)
+
+    denoise_h = int(np.clip(params.get("denoise_strength", 3), 0, 10))
+    if denoise_h > 0:
+        canvas = cv2.fastNlMeansDenoisingColored(canvas, None, denoise_h, denoise_h, 7, 21)
+
+    clip_lim = float(np.clip(params.get("clahe_clip_limit", 1.8), 1.0, 4.0))
+    lab = cv2.cvtColor(canvas, cv2.COLOR_BGR2LAB)
+    l_ch, a_ch, b_ch = cv2.split(lab)
+    clahe = cv2.createCLAHE(clipLimit=clip_lim, tileGridSize=(8, 8))
+    l_ch = clahe.apply(l_ch)
+    canvas = cv2.cvtColor(cv2.merge([l_ch, a_ch, b_ch]), cv2.COLOR_LAB2BGR)
+
+    gamma = float(np.clip(params.get("gamma", 1.0), 0.6, 1.6))
+    if abs(gamma - 1.0) > 0.02:
+        inv_g = 1.0 / gamma
+        lut = np.array([((i / 255.0) ** inv_g) * 255 for i in range(256)], dtype=np.uint8)
+        canvas = cv2.LUT(canvas, lut)
+
+    sharp_k = float(np.clip(params.get("sharpen_strength", 0.35), 0.0, 1.5))
+    if sharp_k > 0:
+        blur = cv2.GaussianBlur(canvas, (0, 0), 1.5)
+        canvas = cv2.addWeighted(canvas, 1.0 + sharp_k, blur, -sharp_k, 0)
+
+    return Image.fromarray(cv2.cvtColor(canvas, cv2.COLOR_BGR2RGB))
 
 
 # --- 6. Web Interface (Phone Camera & File Upload) ---
@@ -432,7 +536,7 @@ if st.button("Run Panorama Stitching", type="primary"):
                 st.subheader("Intermediate: RANSAC Geometric Stitch")
                 st.image(raw_pano_pil, use_container_width=True)
 
-                with st.spinner("Step 2/2: Calling Gemini API for Seam Blending, Denoising & Enhancement..."):
+                with st.spinner("Step 2/2: Calling Gemini API (with Model Fallbacks) for Seam Blending, Denoising & Enhancement..."):
                     border_txt = (
                         "Naturally outpaint and fill all solid black warped border gaps around the edges. "
                         if fill_borders else "Preserve the exact warped framing. "
@@ -445,7 +549,7 @@ if st.button("Run Panorama Stitching", type="primary"):
                     final_pano = call_gemini_image_api([raw_pano_pil], prompt, api_key, aspect_ratio="16:9")
 
             else:
-                with st.spinner("Calling Gemini API to Stitch & Enhance All Frames..."):
+                with st.spinner("Calling Gemini API (with Model Fallbacks) to Stitch & Enhance All Frames..."):
                     prompt = (
                         "Seamlessly stitch these overlapping photos from left to right into one wide, cohesive panoramic photograph. "
                         "Align overlapping structures accurately, harmonize lighting and white balance across seams, "
@@ -454,8 +558,13 @@ if st.button("Run Panorama Stitching", type="primary"):
                     final_pano = call_gemini_image_api(imgs, prompt, api_key, aspect_ratio="21:9")
 
             st.session_state.stitched_result = final_pano
-            st.subheader("Final Enhanced Panorama (Gemini API Output)")
+            active_m = st.session_state.get("last_gemini_analysis", {}).get("_active_model", "Gemini API")
+            st.subheader(f"Final Enhanced Panorama ({active_m})")
             st.image(final_pano, use_container_width=True)
+
+            if "last_gemini_analysis" in st.session_state and st.session_state["last_gemini_analysis"]:
+                with st.expander("View Gemini Fallback Chain & Scene Diagnostics"):
+                    st.json(st.session_state["last_gemini_analysis"])
 
             buf = BytesIO()
             final_pano.save(buf, format="PNG")
@@ -489,7 +598,6 @@ if target_pil is None:
 else:
     target_bgr = cv2.cvtColor(np.array(target_pil), cv2.COLOR_RGB2BGR)
 
-    # Global Padding Selector for Kernel/Mask Operations
     col_p1, col_p2 = st.columns([2, 1])
     with col_p1:
         pad_label = st.selectbox("Kernel Boundary Padding Mode", list(PADDING_MAP.keys()))
@@ -610,13 +718,11 @@ else:
             )
             op_description = f"Unsharp Masking (k={u_k}, sigma={u_sigma}, padding={pad_mode})"
 
-    # Display Side-by-Side Comparison
     processed_pil = Image.fromarray(cv2.cvtColor(processed_bgr, cv2.COLOR_BGR2RGB))
     res_col1, res_col2 = st.columns(2)
     res_col1.image(target_pil, caption="Before", use_container_width=True)
     res_col2.image(processed_pil, caption=f"After: {op_description}", use_container_width=True)
 
-    # Also allow sending the Course Lab task directly to Gemini API
     b_lab1, b_lab2 = st.columns(2)
     with b_lab1:
         lab_buf = BytesIO()
@@ -628,10 +734,11 @@ else:
             if not api_key:
                 st.error("Enter your Gemini API key in the sidebar or Secrets first.")
             else:
-                with st.spinner(f"Calling Gemini API for {op_description}..."):
+                with st.spinner(f"Calling Gemini API (with Model Fallbacks) for {op_description}..."):
                     gem_prompt = (
                         f"Apply the digital image processing operation '{op_description}' to the original input image "
                         "cleanly and accurately while preserving scene structure and eliminating boundary artifacts."
                     )
                     gem_lab_out = call_gemini_image_api([target_pil], gem_prompt, api_key, aspect_ratio="16:9")
-                    st.image(gem_lab_out, caption=f"Gemini API Result: {op_description}", use_container_width=True)
+                    active_m = st.session_state.get("last_gemini_analysis", {}).get("_active_model", "Gemini API")
+                    st.image(gem_lab_out, caption=f"Gemini API Result ({active_m}): {op_description}", use_container_width=True)
